@@ -1,4 +1,4 @@
-name: Build Nokia EA0326GMP Minimal Repeater
+name: Build Nokia EA0326GMP ImmortalWrt
 
 on:
   schedule:
@@ -6,6 +6,10 @@ on:
     - cron: '15 2 * * 1'
   workflow_dispatch:
     inputs:
+      adguardhome_version:
+        description: 'AdGuardHome release tag (leave empty for latest v1.x stable)'
+        required: false
+        default: ''
       publish_release:
         description: 'Publish firmware to GitHub Releases'
         type: boolean
@@ -19,24 +23,37 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       should_build: ${{ steps.cmp.outputs.should_build }}
+      agh_ver: ${{ steps.cmp.outputs.agh_ver }}
     steps:
-      - name: Check upstream updates
+      - name: Check upstream and AdGuardHome updates
         id: cmp
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_AGH: ${{ inputs.adguardhome_version }}
         run: |
+          if [ -n "${INPUT_AGH}" ]; then
+            AGH_VER="${INPUT_AGH}"
+          else
+            AGH_VER=$(gh api "repos/AdguardTeam/AdGuardHome/releases?per_page=20" \
+              --jq '[.[] | select(.prerelease == false and .draft == false and (.tag_name | test("^v1\\.")))][0].tag_name')
+          fi
+          [ -n "${AGH_VER}" ]
+          echo "agh_ver=${AGH_VER}" >> "$GITHUB_OUTPUT"
+
           if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Manual trigger — proceeding with build."
+            echo "Manual trigger — proceeding with build (AGH=${AGH_VER})."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
           UPSTREAM_SHA=$(git ls-remote https://github.com/hanwckf/immortalwrt-mt798x.git refs/heads/openwrt-21.02 | awk '{print substr($1,1,7)}')
-          echo "Upstream openwrt-21.02 HEAD: ${UPSTREAM_SHA}"
-          if [ -n "${UPSTREAM_SHA}" ] && gh release list --repo "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | grep -q "^ea0326gmp-.*-${UPSTREAM_SHA}$"; then
-            echo "Release for ${UPSTREAM_SHA} already exists; skipping scheduled build."
+          TAG_SUFFIX="${UPSTREAM_SHA}-${AGH_VER}"
+          echo "Resolved: upstream=${UPSTREAM_SHA}, AGH=${AGH_VER}"
+          if [ -n "${UPSTREAM_SHA}" ] && gh release list --repo "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | grep -q "^ea0326gmp-.*-${TAG_SUFFIX}$"; then
+            echo "Release for ${TAG_SUFFIX} already exists; skipping scheduled build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "New upstream commit ${UPSTREAM_SHA} detected; proceeding with build."
+            echo "New version ${TAG_SUFFIX} detected; proceeding with build."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -44,6 +61,8 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
+    env:
+      AGH_VER: ${{ needs.check.outputs.agh_ver }}
     steps:
       - name: Checkout build configuration
         uses: actions/checkout@v4
@@ -55,7 +74,7 @@ jobs:
           sudo docker image prune --all --force || true
           df -h
 
-      - name: Install OpenWrt 21.02 build dependencies
+      - name: Install OpenWrt 21.02 build & CI gate dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -65,9 +84,9 @@ jobs:
             libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
             libncurses5-dev libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz \
             mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
-            python3-pip python3-ply python3-docutils qemu-utils re2c rsync \
-            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
-            xmlto xxd zlib1g-dev file
+            python3-bcrypt python3-pip python3-ply python3-docutils qemu-utils qemu-user-static \
+            re2c rsync scons shellcheck squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
+            unzip vim wget xmlto xxd zlib1g-dev file
 
       - name: Clone hanwckf/immortalwrt-mt798x (openwrt-21.02)
         run: |
@@ -87,23 +106,96 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config for nokia_ea0326gmp (minimal repeater)
+      - name: Generate .config for nokia_ea0326gmp (repeater-tuned full suite)
         working-directory: openwrt
         run: |
-          grep -vE '^(CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_ALL_PROFILES|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_TARGET_DEVICE_|CONFIG_TARGET_mediatek|CONFIG_PACKAGE_luci-app-upnp|CONFIG_PACKAGE_luci-i18n-upnp|CONFIG_PACKAGE_miniupnpd|CONFIG_PACKAGE_luci-app-eqos-mtk|CONFIG_PACKAGE_luci-i18n-eqos-mtk|CONFIG_PACKAGE_tcpdump|CONFIG_PACKAGE_nano)' \
+          grep -vE '^(CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_ALL_PROFILES|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_TARGET_DEVICE_|CONFIG_TARGET_mediatek|CONFIG_PACKAGE_luci-app-eqos-mtk|CONFIG_PACKAGE_luci-i18n-eqos-mtk|CONFIG_PACKAGE_luci-app-samba4|CONFIG_PACKAGE_luci-i18n-samba4|CONFIG_PACKAGE_luci-app-usb-printer)' \
             defconfig/mt7981-ax3000.config > .config
           tr -d '\r' < ../config/ea0326gmp.config >> .config
           make defconfig
           echo "=== Verified key config flags ==="
-          grep -E '^(CONFIG_TARGET_mediatek_mt7981_DEVICE_nokia_ea0326gmp|CONFIG_LUCI_LANG_|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_relayd|CONFIG_PACKAGE_luci-proto-relay|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-theme-argon)=' .config
+          grep -E '^(CONFIG_TARGET_mediatek_mt7981_DEVICE_nokia_ea0326gmp|CONFIG_LUCI_LANG_|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_relayd|CONFIG_PACKAGE_luci-proto-relay|CONFIG_PACKAGE_zram-swap|CONFIG_PACKAGE_kmod-wireguard|CONFIG_PACKAGE_luci-app-travelmate|CONFIG_PACKAGE_luci-app-wifischedule|CONFIG_PACKAGE_luci-app-watchcat|CONFIG_PACKAGE_luci-app-nlbwmon|CONFIG_PACKAGE_luci-app-wol|CONFIG_PACKAGE_luci-app-ttyd|CONFIG_PACKAGE_luci-app-sqm|CONFIG_PACKAGE_luci-app-zerotier|CONFIG_PACKAGE_luci-app-timecontrol|CONFIG_PACKAGE_iptables-mod-extra|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-theme-argon)=' .config
 
-      - name: Prepare minimal overlay files
+      - name: Prepare overlay files and pre-staged AdGuardHome (disabled by default)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIFI_DEFAULT_KEY: ${{ secrets.WIFI_PASSWORD_EA0326GMP || 'EA0326GMP-R' }}
+          ADGUARD_DEFAULT_PW: ${{ secrets.ADGUARD_PASSWORD || 'adguard.AA1' }}
         run: |
-          mkdir -p openwrt/files
+          mkdir -p openwrt/files/usr/bin
           cp -a files-ea0326gmp/. openwrt/files/
+
           find openwrt/files -type f -exec sed -i 's/\r$//' {} +
-          chmod 0755 openwrt/files/etc/uci-defaults/zz-ea0326gmp-defaults
-          find openwrt/files -maxdepth 4 -ls
+          chmod 0755 openwrt/files/etc/init.d/adguardhome \
+                     openwrt/files/etc/uci-defaults/zz-ea0326gmp-defaults \
+                     openwrt/files/etc/hotplug.d/iface/99-adguardhome-filters \
+                     openwrt/files/etc/hotplug.d/ntp/99-adguardhome-filters
+          chmod 0644 openwrt/files/etc/config/adguardhome \
+                     openwrt/files/lib/upgrade/keep.d/custom-defaults \
+                     openwrt/files/usr/share/adguardhome/adguardhome.default.yaml
+
+          python3 - <<'PY'
+          import os, bcrypt
+          from pathlib import Path
+
+          wifi_key = os.environ["WIFI_DEFAULT_KEY"]
+          uci_p = Path("openwrt/files/etc/uci-defaults/zz-ea0326gmp-defaults")
+          uci_txt = uci_p.read_text(encoding="utf-8")
+          assert "__WIFI_DEFAULT_KEY__" in uci_txt
+          uci_p.write_text(uci_txt.replace("__WIFI_DEFAULT_KEY__", wifi_key), encoding="utf-8")
+
+          pw = os.environ["ADGUARD_DEFAULT_PW"].encode("utf-8")
+          h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode()
+          assert bcrypt.checkpw(pw, h.encode())
+          agh_p = Path("openwrt/files/usr/share/adguardhome/adguardhome.default.yaml")
+          agh_txt = agh_p.read_text(encoding="utf-8")
+          assert "__ADGUARD_BCRYPT_HASH__" in agh_txt
+          agh_p.write_text(agh_txt.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
+          print("Injected Wi-Fi default key & verified AdGuardHome bcrypt hash:", h[:10] + "...")
+          PY
+
+          TMPDIR=$(mktemp -d)
+          AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
+          echo "Downloading ${AGH_ASSET} (${AGH_VER}) & verifying SHA256..."
+          AGH_SHA=$(gh api "repos/AdguardTeam/AdGuardHome/releases/tags/${AGH_VER}" \
+            --jq ".assets[] | select(.name == \"${AGH_ASSET}\") | .digest | sub(\"^sha256:\"; \"\")")
+          [ -n "${AGH_SHA}" ] || { echo "FAIL: Missing GitHub digest for ${AGH_ASSET}" >&2; exit 1; }
+          curl -fSL "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VER}/${AGH_ASSET}" -o "${TMPDIR}/${AGH_ASSET}"
+          echo "${AGH_SHA}  ${TMPDIR}/${AGH_ASSET}" | sha256sum -c -
+          tar -xzf "${TMPDIR}/${AGH_ASSET}" -C "${TMPDIR}"
+          install -m 0755 "$(find "${TMPDIR}" -type f -name AdGuardHome | head -n 1)" openwrt/files/usr/bin/AdGuardHome
+          rm -rf "${TMPDIR}"
+
+          ls -lh openwrt/files/usr/bin/AdGuardHome
+          file openwrt/files/usr/bin/AdGuardHome
+
+      - name: "[Gate A] Pre-build overlay lint, permissions, and QEMU arm64 binary smoke test"
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -qE 'text|script|JSON|YAML'; then
+              if grep -q $'\r' "$f"; then
+                echo "FAIL: CRLF detected in $f" >&2; exit 1
+              fi
+            fi
+          done < <(find openwrt/files -type f -print0)
+
+          SHELL_FILES=$(find openwrt/files -type f \( -path '*/etc/uci-defaults/*' -o -path '*/etc/init.d/*' -o -path '*/etc/hotplug.d/*' \))
+          for f in $SHELL_FILES; do
+            sh -n "$f"
+            shellcheck -s sh -S warning -e SC1091,SC2034,SC2154,SC3043 "$f"
+            perm=$(stat -c '%a' "$f")
+            [ "$perm" = "755" ] || { echo "FAIL: $f mode is $perm (expected 755)" >&2; exit 1; }
+          done
+
+          file openwrt/files/usr/bin/AdGuardHome | grep -q 'ARM aarch64'
+          AGH_TMP=$(mktemp -d)
+          cp openwrt/files/usr/share/adguardhome/adguardhome.default.yaml "$AGH_TMP/agh.yaml"
+          ! grep -q '__ADGUARD_BCRYPT_HASH__' "$AGH_TMP/agh.yaml"
+          ! grep -q '__WIFI_DEFAULT_KEY__' openwrt/files/etc/uci-defaults/zz-ea0326gmp-defaults
+          qemu-aarch64-static openwrt/files/usr/bin/AdGuardHome --check-config -c "$AGH_TMP/agh.yaml" -w "$AGH_TMP"
+          rm -rf "$AGH_TMP"
+          echo "Gate A PASSED."
 
       - name: Download package sources
         working-directory: openwrt
@@ -128,6 +220,24 @@ jobs:
           ls -lh
           cat sha256sums-ea0326gmp.txt
 
+      - name: "[Gate B] Post-build SquashFS audit and UBI ceiling check"
+        run: |
+          set -euo pipefail
+          IMG_FILE=$(ls -1 release_out/*-squashfs-sysupgrade.bin | head -n1)
+          IMG_BYTES=$(stat -c '%s' "$IMG_FILE")
+          MAX_BYTES=44040192 # 42 MiB hard ceiling for 110 MiB UBI (256MB RAM safe)
+          echo "Sysupgrade image: $IMG_FILE ($IMG_BYTES bytes / $((IMG_BYTES/1048576)) MiB, ceiling 42 MiB)"
+          [ "$IMG_BYTES" -le "$MAX_BYTES" ] || { echo "FAIL: Image exceeds 42 MiB ceiling!" >&2; exit 1; }
+
+          CHK_DIR=$(mktemp -d)
+          tar -xf "$IMG_FILE" --wildcards --strip-components=1 -C "$CHK_DIR" '*/root'
+          unsquashfs -ll "$CHK_DIR/root" > "$CHK_DIR/sqfs_list.txt"
+          grep -qE '^-rwxr-xr-x .* squashfs-root/etc/uci-defaults/zz-ea0326gmp-defaults$' "$CHK_DIR/sqfs_list.txt"
+          grep -qE '^-rw-r--r-- .* squashfs-root/lib/upgrade/keep\.d/custom-defaults$' "$CHK_DIR/sqfs_list.txt"
+          ! grep -q 'squashfs-root/usr/lib/ddns/dynamic_dns_functions.sh' "$CHK_DIR/sqfs_list.txt"
+          rm -rf "$CHK_DIR"
+          echo "Gate B PASSED."
+
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
@@ -140,17 +250,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="ea0326gmp-$(date -u +%Y%m%d-%H%M)-${SOURCE_SHA}"
+          TAG="ea0326gmp-$(date -u +%Y%m%d-%H%M)-${SOURCE_SHA}-${AGH_VER}"
           NOTES=$(cat <<EOF
-          ## Nokia EA0326GMP — ImmortalWrt 21.02 Minimal Repeater
+          ## Nokia EA0326GMP (NAND 110MB UBI, 256MB RAM) — ImmortalWrt 21.02
 
           - **Source**: \`hanwckf/immortalwrt-mt798x\` (\`openwrt-21.02\` @ \`${SOURCE_SHA}\`)
           - **SAEnguine Fix**: Included (\`022-fix-saenguine.patch\` + \`023-fix-saenguine-2.patch\`)
-          - **Target**: \`mediatek/mt7981\` — \`nokia_ea0326gmp\` (NAND 110MB UBI)
-          - **Defaults (fresh flash)**:
-            - LAN IP: \`192.168.8.1\` | Hostname: \`EA0326GMP\` | Language: \`auto\` | Timezone: \`Europe/Berlin\`
-            - Wi-Fi: \`ea0326gmp_2.4GHz\` / \`ea0326gmp_5GHz\` (\`sae-mixed\`), password: \`EA0326GMP-R\`
-          - **Included**: \`kmod-mt_wifi\` 7.6.7.3 + \`mtwifi-cfg\` (AP + STA 中继), \`relayd\` + \`luci-proto-relay\` (无线桥接中继), \`luci-app-turboacc-mtk\`, \`luci-theme-argon\`, \`openssh-sftp-server\`
+          - **Repeater Stability**: MediaTek HNAT disabled by default (\`turboacc.config.fastpath=disabled\`, \`global.set=1\`) to avoid \`relayd\` conflicts; \`zram-swap\` enabled for 256MB RAM
+          - **Defaults (fresh flash, preserved across \`sysupgrade\`)**:
+            - LAN IP: \`192.168.8.1\` | Hostname: \`EA0326GMP\` | Language: \`auto\` | Timezone: \`Europe/Berlin\` | Wi-Fi Country: \`DE\`
+            - Wi-Fi: \`ea0326gmp_2.4GHz\` (\`HE20\`) / \`ea0326gmp_5GHz\` (\`HE160\`), \`sae-mixed\`
+          - **Pre-installed (All Disabled by Default)**: \`mt_wifi\` + \`mtwifi-cfg\`, \`relayd\` + \`luci-proto-relay\`, \`travelmate\`, \`WireGuard\`, \`AdGuardHome\` \`${AGH_VER}\` (\`192.168.8.1:3000\`, \`HaGeZi Light\`, \`GOMEMLIMIT=48MiB\`, optional \`CHN: AdRules\`), \`ZeroTier\`, \`UPnP\`, \`MWAN3\`, \`Wi-Fi Schedule\`, \`Watchcat\`, \`nlbwmon\`, \`WoL\`, \`ttyd\`, \`SQM\`, \`TimeControl\`, \`autoreboot\`
 
           ### SHA256
           \`\`\`
@@ -159,5 +269,5 @@ jobs:
           EOF
           )
           gh release create "${TAG}" release_out/* \
-            --title "Nokia EA0326GMP ImmortalWrt Minimal Repeater (${SOURCE_SHA}, SAEnguine patched)" \
+            --title "Nokia EA0326GMP ImmortalWrt (${SOURCE_SHA}, SAEnguine patched)" \
             --notes "${NOTES}"

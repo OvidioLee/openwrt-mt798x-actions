@@ -1,34 +1,58 @@
 #!/bin/sh
 
-# 1. Default LAN IP: 192.168.8.1 (only change if still stock 192.168.1.1)
-CUR_IP="$(uci -q get network.lan.ipaddr)"
-if [ -z "$CUR_IP" ] || [ "$CUR_IP" = "192.168.1.1" ]; then
-	uci set network.lan.ipaddr='192.168.8.1'
-	uci commit network
-fi
+TARGET_VER=1
+CUR_VER="$(uci -q get system.custom_defaults.version 2>/dev/null || echo 0)"
+case "$CUR_VER" in
+	''|*[!0-9]*) CUR_VER=0 ;;
+esac
 
-# 2. Hostname, Germany timezone (Europe/Berlin), EU NTP, and auto LuCI language
-CUR_HOST="$(uci -q get system.@system[0].hostname)"
-if [ -z "$CUR_HOST" ] || [ "$CUR_HOST" = "ImmortalWrt" ] || [ "$CUR_HOST" = "OpenWrt" ]; then
-	uci set system.@system[0].hostname='EA0326GMP'
-fi
-uci set system.@system[0].zonename='Europe/Berlin'
-uci set system.@system[0].timezone='CET-1CEST,M3.5.0,M10.5.0/3'
-uci -q delete system.ntp.server
-uci add_list system.ntp.server='0.de.pool.ntp.org'
-uci add_list system.ntp.server='1.de.pool.ntp.org'
-uci add_list system.ntp.server='2.de.pool.ntp.org'
-uci add_list system.ntp.server='pool.ntp.org'
-uci commit system
+# ==============================================================================
+# TIER 1: First-boot / firstboot factory-reset defaults ONLY (CUR_VER == 0)
+# Never runs again on sysupgrade with preserved settings, so user edits stay intact.
+# ==============================================================================
+if [ "$CUR_VER" -eq 0 ]; then
+	# 1. Default LAN IP: 192.168.8.1 (only change if still stock 192.168.1.1)
+	CUR_IP="$(uci -q get network.lan.ipaddr)"
+	if [ -z "$CUR_IP" ] || [ "$CUR_IP" = "192.168.1.1" ]; then
+		uci set network.lan.ipaddr='192.168.8.1'
+		uci commit network
+	fi
 
-uci set luci.main.lang='auto'
-uci commit luci
+	# 2. Hostname, Germany timezone (Europe/Berlin), DE NTP, auto LuCI language
+	CUR_HOST="$(uci -q get system.@system[0].hostname)"
+	if [ -z "$CUR_HOST" ] || [ "$CUR_HOST" = "ImmortalWrt" ] || [ "$CUR_HOST" = "OpenWrt" ]; then
+		uci set system.@system[0].hostname='EA0326GMP'
+	fi
+	uci set system.@system[0].zonename='Europe/Berlin'
+	uci set system.@system[0].timezone='CET-1CEST,M3.5.0,M10.5.0/3'
+	uci -q delete system.ntp.server
+	uci add_list system.ntp.server='0.de.pool.ntp.org'
+	uci add_list system.ntp.server='1.de.pool.ntp.org'
+	uci add_list system.ntp.server='2.de.pool.ntp.org'
+	uci add_list system.ntp.server='pool.ntp.org'
+	uci -q get system.@imm_init[0] >/dev/null || uci add system imm_init >/dev/null
+	uci set system.@imm_init[0].system_chn='1'
+	uci set system.@imm_init[0].lang='1'
+	uci commit system
 
-# 3. Default Wi-Fi config (only apply on fresh flash / unconfigured Wi-Fi)
-CUR_KEY_2G="$(uci -q get wireless.default_MT7981_1_1.key)"
-CUR_KEY_5G="$(uci -q get wireless.default_MT7981_1_2.key)"
-if [ ! -s /etc/config/wireless ] || { [ -z "$CUR_KEY_2G" ] && [ -z "$CUR_KEY_5G" ]; }; then
-	cat <<'EOF' > /etc/config/wireless
+	uci set luci.main.lang='auto'
+	uci commit luci
+
+	# 3. Disable MediaTek HNAT by default on EA0326GMP for relayd wireless repeater stability
+	#    Set turboacc.global.set='1' so upstream uci-defaults/turboacc never resets it on upgrade
+	if uci -q get turboacc.config >/dev/null; then
+		uci set turboacc.config.fastpath='disabled'
+		uci set turboacc.config.fullcone='0'
+		uci -q get turboacc.global >/dev/null || uci set turboacc.global=turboacc
+		uci set turboacc.global.set='1'
+		uci commit turboacc
+	fi
+
+	# 4. Default Wi-Fi config (DE country, HE20 on 2.4G + noscan=0, HE160 on 5G)
+	CUR_KEY_2G="$(uci -q get wireless.default_MT7981_1_1.key)"
+	CUR_KEY_5G="$(uci -q get wireless.default_MT7981_1_2.key)"
+	if [ ! -s /etc/config/wireless ] || { [ -z "$CUR_KEY_2G" ] && [ -z "$CUR_KEY_5G" ]; }; then
+		cat <<'EOF' > /etc/config/wireless
 config wifi-device 'MT7981_1_1'
 	option type 'mtwifi'
 	option phy 'ra0'
@@ -36,10 +60,10 @@ config wifi-device 'MT7981_1_1'
 	option dbdc_main '1'
 	option channel 'auto'
 	option txpower '100'
-	option htmode 'HE40'
-	option country 'CN'
+	option htmode 'HE20'
+	option country 'DE'
 	option mu_beamformer '1'
-	option noscan '1'
+	option noscan '0'
 	option serialize '1'
 
 config wifi-iface 'default_MT7981_1_1'
@@ -48,7 +72,7 @@ config wifi-iface 'default_MT7981_1_1'
 	option mode 'ap'
 	option ssid 'ea0326gmp_2.4GHz'
 	option encryption 'sae-mixed'
-	option key 'EA0326GMP-R'
+	option key '__WIFI_DEFAULT_KEY__'
 
 config wifi-device 'MT7981_1_2'
 	option type 'mtwifi'
@@ -58,7 +82,7 @@ config wifi-device 'MT7981_1_2'
 	option channel 'auto'
 	option txpower '100'
 	option htmode 'HE160'
-	option country 'CN'
+	option country 'DE'
 	option mu_beamformer '1'
 	option noscan '1'
 	option serialize '1'
@@ -69,9 +93,47 @@ config wifi-iface 'default_MT7981_1_2'
 	option mode 'ap'
 	option ssid 'ea0326gmp_5GHz'
 	option encryption 'sae-mixed'
-	option key 'EA0326GMP-R'
+	option key '__WIFI_DEFAULT_KEY__'
 EOF
-	chmod 0600 /etc/config/wireless
+		chmod 0600 /etc/config/wireless
+	fi
+
+	# 5. Disable ALL optional services by default (256MB RAM protection + zero conflicts)
+	for svc in adguardhome miniupnpd mwan3 travelmate relayd watchcat nlbwmon etherwake ttyd sqm zerotier timecontrol autoreboot; do
+		[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable
+	done
+	if uci -q get watchcat.@watchcat[0] >/dev/null; then
+		uci -q delete watchcat.@watchcat[0]
+		uci commit watchcat
+	fi
+	if uci -q get mwan3.wan >/dev/null; then
+		uci set mwan3.wan.enabled='0'
+		uci commit mwan3
+	fi
+	if uci -q get ttyd.@ttyd[0] >/dev/null; then
+		uci set ttyd.@ttyd[0].enable='0'
+		uci commit ttyd
+	fi
+
+	# 6. Pre-stage AdGuardHome config (DISABLED by default; leaves dnsmasq stock until enabled)
+	if [ ! -f /etc/adguardhome.yaml ] && [ -f /usr/share/adguardhome/adguardhome.default.yaml ]; then
+		cp /usr/share/adguardhome/adguardhome.default.yaml /etc/adguardhome.yaml
+		chmod 0600 /etc/adguardhome.yaml
+		uci set adguardhome.config=adguardhome
+		uci set adguardhome.config.enabled='0'
+		uci set adguardhome.config.workdir='/var/adguardhome'
+		uci commit adguardhome
+		/etc/init.d/adguardhome disable
+	fi
+fi
+
+# ==============================================================================
+# TIER 2: Record applied schema version (persisted across sysupgrade, wiped on firstboot)
+# ==============================================================================
+if [ "$CUR_VER" -lt "$TARGET_VER" ]; then
+	uci set system.custom_defaults=defaults_state
+	uci set system.custom_defaults.version="$TARGET_VER"
+	uci commit system
 fi
 
 exit 0
