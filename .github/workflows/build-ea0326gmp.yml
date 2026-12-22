@@ -95,7 +95,7 @@ jobs:
           tr -d '\r' < ../config/ea0326gmp.config >> .config
           make defconfig
           echo "=== Verified key config flags ==="
-          grep -E '^(CONFIG_TARGET_mediatek_mt7981_DEVICE_nokia_ea0326gmp|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_relayd|CONFIG_PACKAGE_luci-proto-relay|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-theme-argon)=' .config
+          grep -E '^(CONFIG_TARGET_mediatek_mt7981_DEVICE_nokia_ea0326gmp|CONFIG_LUCI_LANG_|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_relayd|CONFIG_PACKAGE_luci-proto-relay|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-theme-argon)=' .config
 
       - name: Prepare minimal overlay files
         run: |
