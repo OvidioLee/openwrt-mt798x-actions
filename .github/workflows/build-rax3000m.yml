@@ -1,0 +1,216 @@
+name: Build RAX3000M ImmortalWrt
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (03:00/04:00 Europe/Berlin)
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      sing_box_version:
+        description: 'sing-box version (without v prefix)'
+        required: false
+        default: '1.13.14'
+      adguardhome_version:
+        description: 'AdGuardHome release tag'
+        required: false
+        default: 'v0.107.78'
+      publish_release:
+        description: 'Publish firmware to GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.cmp.outputs.should_build }}
+    steps:
+      - name: Check upstream updates
+        id: cmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual trigger — proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          UPSTREAM_SHA=$(git ls-remote https://github.com/hanwckf/immortalwrt-mt798x.git refs/heads/openwrt-21.02 | awk '{print substr($1,1,7)}')
+          echo "Upstream openwrt-21.02 HEAD: ${UPSTREAM_SHA}"
+          if [ -n "${UPSTREAM_SHA}" ] && gh release list --repo "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | grep -q "^rax3000m-.*-${UPSTREAM_SHA}$"; then
+            echo "Release for ${UPSTREAM_SHA} already exists; skipping scheduled build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream commit ${UPSTREAM_SHA} detected; proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install OpenWrt 21.02 build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz \
+            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-bcrypt python3-pip python3-ply python3-docutils qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
+            xmlto xxd zlib1g-dev file
+
+      - name: Clone hanwckf/immortalwrt-mt798x (openwrt-21.02)
+        run: |
+          git clone --depth=1 -b openwrt-21.02 https://github.com/hanwckf/immortalwrt-mt798x.git openwrt
+          cd openwrt
+          COMMIT_SHA=$(git rev-parse --short=7 HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          echo "SOURCE_SHA=${COMMIT_SHA}" >> "$GITHUB_ENV"
+          echo "SOURCE_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
+          echo "HEAD: ${COMMIT_SHA} - ${COMMIT_MSG}"
+          ls -la package/mtk/drivers/mt_wifi/patches-7673/022-fix-saenguine.patch \
+                 package/mtk/drivers/mt_wifi/patches-7673/023-fix-saenguine-2.patch
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for cmcc_rax3000m (NAND 114M UBI)
+        working-directory: openwrt
+        run: |
+          grep -vE '^(CONFIG_TARGET_MULTI_PROFILE|CONFIG_TARGET_ALL_PROFILES|CONFIG_TARGET_PER_DEVICE_ROOTFS|CONFIG_TARGET_DEVICE_|CONFIG_TARGET_mediatek)' \
+            defconfig/mt7981-ax3000.config > .config
+          tr -d '\r' < ../config/extra.config >> .config
+          make defconfig
+          echo "=== Verified key config flags ==="
+          grep -E '^(CONFIG_TARGET_mediatek_mt7981_DEVICE_cmcc_rax3000m|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_kmod-wireguard|CONFIG_PACKAGE_wireguard-tools|CONFIG_PACKAGE_luci-app-wireguard|CONFIG_PACKAGE_luci-proto-wireguard|CONFIG_PACKAGE_kmod-tun|CONFIG_PACKAGE_ip-full|CONFIG_PACKAGE_luci-app-upnp|CONFIG_PACKAGE_luci-app-samba4|CONFIG_PACKAGE_luci-app-eqos-mtk|CONFIG_PACKAGE_luci-app-mwan3|CONFIG_PACKAGE_luci-app-autoreboot|CONFIG_PACKAGE_luci-app-turboacc-mtk|CONFIG_PACKAGE_luci-app-mtwifi-cfg|CONFIG_PACKAGE_luci-theme-argon)=' .config
+
+      - name: Prepare overlay files, default configs, sing-box and AdGuardHome
+        env:
+          SB_VER: ${{ inputs.sing_box_version || '1.13.14' }}
+          AGH_VER: ${{ inputs.adguardhome_version || 'v0.107.78' }}
+        run: |
+          mkdir -p openwrt/files/usr/bin
+          cp -a files/. openwrt/files/
+
+          # Normalize line endings to LF for all text files copied from Windows
+          find openwrt/files -type f -exec sed -i 's/\r$//' {} +
+          chmod 0755 openwrt/files/etc/init.d/adguardhome \
+                     openwrt/files/etc/uci-defaults/zz-custom-defaults \
+                     openwrt/files/etc/hotplug.d/iface/99-adguardhome-filters
+          chmod 0644 openwrt/files/etc/config/adguardhome \
+                     openwrt/files/usr/share/adguardhome/adguardhome.default.yaml
+
+          # Inject verified bcrypt hash for AdGuardHome default password (adguard / adguard.AA1)
+          python3 - <<'PY'
+          import bcrypt
+          from pathlib import Path
+          pw = b"adguard.AA1"
+          h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode()
+          assert bcrypt.checkpw(pw, h.encode())
+          p = Path("openwrt/files/usr/share/adguardhome/adguardhome.default.yaml")
+          text = p.read_text(encoding="utf-8")
+          assert "__ADGUARD_BCRYPT_HASH__" in text
+          p.write_text(text.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
+          print("Injected verified bcrypt hash:", h[:10] + "...")
+          PY
+
+          TMPDIR=$(mktemp -d)
+          echo "Downloading sing-box v${SB_VER} (linux-arm64)..."
+          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-arm64.tar.gz" -o "${TMPDIR}/sing-box.tar.gz"
+          tar -xzf "${TMPDIR}/sing-box.tar.gz" -C "${TMPDIR}"
+          SB_BIN=$(find "${TMPDIR}" -type f -name sing-box | head -n 1)
+          install -m 0755 "${SB_BIN}" openwrt/files/usr/bin/sing-box
+
+          echo "Downloading AdGuardHome ${AGH_VER} (linux_arm64)..."
+          curl -fSL "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VER}/AdGuardHome_linux_arm64.tar.gz" -o "${TMPDIR}/agh.tar.gz"
+          tar -xzf "${TMPDIR}/agh.tar.gz" -C "${TMPDIR}"
+          AGH_BIN=$(find "${TMPDIR}" -type f -name AdGuardHome | head -n 1)
+          install -m 0755 "${AGH_BIN}" openwrt/files/usr/bin/AdGuardHome
+
+          rm -rf "${TMPDIR}"
+          ls -lh openwrt/files/usr/bin/sing-box openwrt/files/usr/bin/AdGuardHome
+          file openwrt/files/usr/bin/sing-box openwrt/files/usr/bin/AdGuardHome
+          find openwrt/files -maxdepth 4 -ls
+
+      - name: Download package sources
+        working-directory: openwrt
+        run: |
+          make download -j8 || make download -j4
+          find dl -size -1024c -exec ls -l {} \; -delete
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          echo "Building with $(nproc) threads..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect firmware outputs
+        run: |
+          mkdir -p release_out
+          cp -v openwrt/bin/targets/mediatek/mt7981/*cmcc_rax3000m* release_out/
+          cp -v openwrt/bin/targets/mediatek/mt7981/sha256sums release_out/ || true
+          cp -v openwrt/bin/targets/mediatek/mt7981/config.buildinfo release_out/ || true
+          cd release_out
+          sha256sum *cmcc_rax3000m* > sha256sums-rax3000m.txt
+          ls -lh
+          cat sha256sums-rax3000m.txt
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rax3000m-immortalwrt-${{ env.SOURCE_SHA }}
+          path: release_out/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SB_VER: ${{ inputs.sing_box_version || '1.13.14' }}
+          AGH_VER: ${{ inputs.adguardhome_version || 'v0.107.78' }}
+        run: |
+          TAG="rax3000m-$(date -u +%Y%m%d-%H%M)-${SOURCE_SHA}"
+          NOTES=$(cat <<EOF
+          ## CMCC RAX3000M (NAND 114MB UBI) — ImmortalWrt 21.02
+
+          - **Source**: \`hanwckf/immortalwrt-mt798x\` (\`openwrt-21.02\` @ \`${SOURCE_SHA}\`)
+          - **SAEnguine Fix**: Included (\`022-fix-saenguine.patch\` + \`023-fix-saenguine-2.patch\`)
+          - **Defaults (fresh flash)**:
+            - LAN IP: \`192.168.7.1\` | Language: \`auto\` | Timezone: \`Europe/Berlin\`
+            - Wi-Fi: \`rax3000m_2.4GHz\` / \`rax3000m_5GHz\` (\`sae-mixed\`), password: \`rax3000M-R\`
+            - AdGuardHome: \`http://192.168.7.1:3000\`, login: \`adguard\` / \`adguard.AA1\` (DNS \`5353\`, \`dnsmasq\` forwarded)
+          - **Built-in WireGuard**: \`kmod-wireguard\` + \`wireguard-tools\` + \`luci-proto-wireguard\` + \`luci-app-wireguard\`
+          - **Built-in AdGuardHome**: \`${AGH_VER}\` (\`/usr/bin/AdGuardHome\` + \`/etc/init.d/adguardhome\`)
+          - **Built-in sing-box**: \`v${SB_VER}\` (\`/usr/bin/sing-box\` + \`kmod-tun\` + \`ip-full\`)
+          - **Plugins**: \`mtwifi-cfg\`, \`turboacc-mtk\`, \`eqos-mtk\`, \`upnp\`, \`samba4\` + USB, \`mwan3\`, \`autoreboot\`, \`argon\`, \`openssh-sftp-server\`, \`curl\`
+
+          ### SHA256
+          \`\`\`
+          $(cat release_out/sha256sums-rax3000m.txt)
+          \`\`\`
+          EOF
+          )
+          gh release create "${TAG}" release_out/* \
+            --title "RAX3000M ImmortalWrt (${SOURCE_SHA}, SAEnguine patched)" \
+            --notes "${NOTES}"

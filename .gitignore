@@ -1,0 +1,4 @@
+releases/
+*.bin
+*.img
+*.tar.gz

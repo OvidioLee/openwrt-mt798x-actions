@@ -1,0 +1,97 @@
+#!/bin/sh
+
+# 1. Default LAN IP: 192.168.7.1 (only change if still stock 192.168.1.1)
+CUR_IP="$(uci -q get network.lan.ipaddr)"
+if [ -z "$CUR_IP" ] || [ "$CUR_IP" = "192.168.1.1" ]; then
+	uci set network.lan.ipaddr='192.168.7.1'
+	uci commit network
+fi
+
+# 2. Hostname, Germany timezone (Europe/Berlin), EU NTP, and auto LuCI language
+CUR_HOST="$(uci -q get system.@system[0].hostname)"
+if [ -z "$CUR_HOST" ] || [ "$CUR_HOST" = "ImmortalWrt" ] || [ "$CUR_HOST" = "OpenWrt" ]; then
+	uci set system.@system[0].hostname='RAX3000M'
+fi
+uci set system.@system[0].zonename='Europe/Berlin'
+uci set system.@system[0].timezone='CET-1CEST,M3.5.0,M10.5.0/3'
+uci -q delete system.ntp.server
+uci add_list system.ntp.server='0.de.pool.ntp.org'
+uci add_list system.ntp.server='1.de.pool.ntp.org'
+uci add_list system.ntp.server='2.de.pool.ntp.org'
+uci add_list system.ntp.server='pool.ntp.org'
+uci commit system
+
+uci set luci.main.lang='auto'
+uci commit luci
+
+# 3. Default Wi-Fi config (only apply on fresh flash / unconfigured Wi-Fi)
+CUR_KEY_2G="$(uci -q get wireless.default_MT7981_1_1.key)"
+CUR_KEY_5G="$(uci -q get wireless.default_MT7981_1_2.key)"
+if [ ! -s /etc/config/wireless ] || { [ -z "$CUR_KEY_2G" ] && [ -z "$CUR_KEY_5G" ]; }; then
+	cat <<'EOF' > /etc/config/wireless
+config wifi-device 'MT7981_1_1'
+	option type 'mtwifi'
+	option phy 'ra0'
+	option band '2g'
+	option dbdc_main '1'
+	option channel 'auto'
+	option txpower '100'
+	option htmode 'HE40'
+	option country 'CN'
+	option mu_beamformer '1'
+	option noscan '1'
+	option serialize '1'
+
+config wifi-iface 'default_MT7981_1_1'
+	option device 'MT7981_1_1'
+	option network 'lan'
+	option mode 'ap'
+	option ssid 'rax3000m_2.4GHz'
+	option encryption 'sae-mixed'
+	option key 'rax3000M-R'
+
+config wifi-device 'MT7981_1_2'
+	option type 'mtwifi'
+	option phy 'rax0'
+	option band '5g'
+	option dbdc_main '0'
+	option channel 'auto'
+	option txpower '100'
+	option htmode 'HE160'
+	option country 'CN'
+	option mu_beamformer '1'
+	option noscan '1'
+	option serialize '1'
+
+config wifi-iface 'default_MT7981_1_2'
+	option device 'MT7981_1_2'
+	option network 'lan'
+	option mode 'ap'
+	option ssid 'rax3000m_5GHz'
+	option encryption 'sae-mixed'
+	option key 'rax3000M-R'
+EOF
+	chmod 0600 /etc/config/wireless
+fi
+
+# 4. Default AdGuardHome setup (only initialize if /etc/adguardhome.yaml does not exist)
+if [ ! -f /etc/adguardhome.yaml ] && [ -f /usr/share/adguardhome/adguardhome.default.yaml ]; then
+	cp /usr/share/adguardhome/adguardhome.default.yaml /etc/adguardhome.yaml
+	chmod 0600 /etc/adguardhome.yaml
+
+	uci set adguardhome.config=adguardhome
+	uci set adguardhome.config.enabled='1'
+	uci set adguardhome.config.workdir='/var/adguardhome'
+	uci commit adguardhome
+	/etc/init.d/adguardhome enable
+
+	if ! uci -q get dhcp.@dnsmasq[0].server | grep -q '127.0.0.1#5353'; then
+		uci -q delete dhcp.@dnsmasq[0].server
+		uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5353'
+		uci set dhcp.@dnsmasq[0].noresolv='1'
+		uci set dhcp.@dnsmasq[0].cachesize='8000'
+		uci commit dhcp
+	fi
+fi
+
+exit 0
